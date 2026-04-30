@@ -48,6 +48,14 @@ AGENT_BADGES = {
     "SYNTHESIZER": "✨ *SYNTHESIZER*",
 }
 
+# What to label "I'm starting to think" placeholders with.
+AGENT_TASK_HINTS = {
+    "PLANNER": "decomposing the query…",
+    "ANALYST": "running the reasoning…",
+    "CRITIC": "reviewing the analysis…",
+    "SYNTHESIZER": "polishing the final answer…",
+}
+
 log = logging.getLogger("openmul.telegram")
 
 
@@ -160,6 +168,7 @@ HELP_TEXT = (
     "/ask <query>   — explicitly ask a question\n"
     "/quiet         — toggle: only show the final SYNTHESIZER answer\n"
     "                 (default: stream every agent step)\n"
+    "/fast          — toggle: skip multi-agent, single-shot answer (fastest)\n"
     "/status        — show provider, current mode, your user id\n"
     "/help          — show this message"
 )
@@ -189,6 +198,9 @@ class _BotState:
         # presence in this set means quiet mode; if False, presence means
         # stream mode.
         self.quiet_chats: Set[int] = set()
+        # Chats that opted into "fast" mode: skip multi-agent and go straight
+        # to a synthesizer-direct answer.
+        self.fast_chats: Set[int] = set()
 
 
 def _wants_stream(state: _BotState, chat_id: int) -> bool:
@@ -276,6 +288,21 @@ def build_application(
             "mode: " + ("stream every agent step" if stream else "quiet (final answer only)")
         )
 
+    async def cmd_fast(update: "Update", _ctx: "ContextTypes.DEFAULT_TYPE") -> None:
+        if await _reject_if_disallowed(update):
+            return
+        chat = update.effective_chat
+        if chat is None:
+            return
+        if chat.id in state.fast_chats:
+            state.fast_chats.discard(chat.id)
+            await chat.send_message("fast mode: OFF — full multi-agent pipeline")
+        else:
+            state.fast_chats.add(chat.id)
+            await chat.send_message(
+                "fast mode: ON — single-shot SYNTHESIZER answer (no Planner / Analyst / Critic)"
+            )
+
     async def cmd_ask(update: "Update", ctx: "ContextTypes.DEFAULT_TYPE") -> None:
         if await _reject_if_disallowed(update):
             return
@@ -304,43 +331,81 @@ def build_application(
             return
 
         stream = _wants_stream(state, chat.id)
+        fast = chat.id in state.fast_chats
         loop = asyncio.get_running_loop()
         seen_synthesizer = False
+        # message_id of the most recent "agent thinking…" placeholder.
+        # We edit it in place once the agent's content arrives so the chat
+        # gives instant feedback instead of long silent gaps.
+        current_placeholder: Dict[str, Optional[int]] = {"id": None, "agent": None}
 
-        async def _send_step(msg: AgentMessage) -> None:
+        async def _send_placeholder(agent: str) -> None:
+            if not stream or agent == "SYNTHESIZER":
+                # SYNTHESIZER content is folded into the polished final
+                # answer below, so no placeholder for it.
+                return
+            badge = AGENT_BADGES.get(agent, f"*{agent}*")
+            hint = AGENT_TASK_HINTS.get(agent, "thinking…")
+            try:
+                msg = await chat.send_message(
+                    f"{badge}\n_{hint}_",
+                    parse_mode="Markdown",
+                )
+                current_placeholder["id"] = msg.message_id
+                current_placeholder["agent"] = agent
+            except Exception:  # noqa: BLE001
+                log.exception("Failed to send placeholder for %s", agent)
+                current_placeholder["id"] = None
+
+        async def _resolve_placeholder(msg: AgentMessage) -> None:
             nonlocal seen_synthesizer
-            # Always skip streaming the SYNTHESIZER step — its content IS the
-            # final answer and we send that as a polished standalone message
-            # below.
             if msg.agent == "SYNTHESIZER":
                 seen_synthesizer = True
                 return
-            try:
-                await chat.send_message(
-                    render_agent_step(msg, body_limit=state.max_message_len),
-                    parse_mode="Markdown",
-                )
-            except Exception:  # noqa: BLE001 — Markdown errors must not break the run
-                # Retry without Markdown in case the body has unbalanced
-                # asterisks / underscores.
+            text = render_agent_step(msg, body_limit=state.max_message_len)
+            placeholder_id = current_placeholder["id"]
+            if (
+                placeholder_id is not None
+                and current_placeholder["agent"] == msg.agent
+            ):
                 try:
-                    await chat.send_message(render_agent_step(msg, body_limit=state.max_message_len))
+                    await chat.get_bot().edit_message_text(
+                        chat_id=chat.id,
+                        message_id=placeholder_id,
+                        text=text,
+                        parse_mode="Markdown",
+                    )
+                    return
+                except Exception:  # noqa: BLE001
+                    # Edit failed (Markdown parsing, message gone, etc.) —
+                    # fall back to a fresh send.
+                    pass
+            try:
+                await chat.send_message(text, parse_mode="Markdown")
+            except Exception:  # noqa: BLE001
+                try:
+                    await chat.send_message(text)
                 except Exception:
                     log.exception("Failed to send agent step")
 
+        def _on_step_start(agent: str) -> None:
+            asyncio.run_coroutine_threadsafe(_send_placeholder(agent), loop)
+
         def _on_message(msg: AgentMessage) -> None:
             if not stream:
+                # In quiet/non-streaming mode we just rely on the final
+                # synthesised answer below; nothing to do per-step.
                 return
-            # We're called from a worker thread (asyncio.to_thread); schedule
-            # the actual Telegram send back on the bot's event loop.
-            asyncio.run_coroutine_threadsafe(_send_step(msg), loop)
+            asyncio.run_coroutine_threadsafe(_resolve_placeholder(msg), loop)
 
         try:
             await chat.send_chat_action(action="typing")
         except Exception:  # noqa: BLE001 — typing indicator is best-effort
             pass
         try:
-            result = await asyncio.to_thread(state.engine.run, query, _on_message)
+            result = await asyncio.to_thread(
+                state.engine.run, query, _on_message, _on_step_start, fast
+            )
         except Exception as exc:  # noqa: BLE001 — surface model/provider errors
             log.exception("OpenMul.run failed")
             msg = str(exc)
@@ -367,6 +432,7 @@ def build_application(
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("quiet", cmd_quiet))
+    app.add_handler(CommandHandler("fast", cmd_fast))
     app.add_handler(CommandHandler("ask", cmd_ask))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
     return app

@@ -11,6 +11,7 @@ from openmul.providers import LLMProvider, get_provider
 from openmul.types import AgentMessage, RunResult
 
 OnMessage = Callable[[AgentMessage], None]
+OnStepStart = Callable[[str], None]
 
 _TRIVIAL_PATTERNS = [
     re.compile(r"^\s*(hi|hello|hey|halo|hai|test|ping)\b", re.IGNORECASE),
@@ -41,7 +42,9 @@ class OpenMul:
     """High-level entrypoint to the OpenMul pipeline."""
 
     provider: LLMProvider
-    max_iterations: int = 2
+    # Default to a single Critic pass. The retry loop is the slowest part of
+    # the pipeline so we only enable it when the caller asks for it.
+    max_iterations: int = 1
     confidence_threshold: float = 0.9
 
     @classmethod
@@ -52,16 +55,29 @@ class OpenMul:
         self,
         query: str,
         on_message: Optional[OnMessage] = None,
+        on_step_start: Optional[OnStepStart] = None,
+        force_direct: bool = False,
     ) -> RunResult:
         """Execute the multi-agent pipeline.
 
-        ``on_message`` is invoked once for every ``AgentMessage`` as it is
-        produced, in order — useful for streaming progress to a UI (e.g. the
-        Telegram bot) instead of waiting for the final synthesised answer.
-        Exceptions raised inside the callback are swallowed so a buggy UI
-        never breaks the pipeline.
+        ``on_step_start`` (if given) is called with the agent name *before*
+        the LLM call begins — useful for showing "agent X thinking…" UI.
+        ``on_message`` is then called with the resulting :class:`AgentMessage`
+        once the agent finishes. Both callbacks run synchronously inside
+        ``run`` and any exceptions they raise are swallowed.
+
+        ``force_direct=True`` skips the multi-agent dance entirely and goes
+        straight to the SYNTHESIZER, regardless of how complex the query
+        looks. Useful for fast/quiet modes.
         """
         messages: List[AgentMessage] = []
+
+        def step(name: str) -> None:
+            if on_step_start is not None:
+                try:
+                    on_step_start(name)
+                except Exception:  # noqa: BLE001 — UI errors must not break the run
+                    pass
 
         def emit(msg: AgentMessage) -> None:
             messages.append(msg)
@@ -71,7 +87,8 @@ class OpenMul:
                 except Exception:  # noqa: BLE001 — UI errors must not break the run
                     pass
 
-        if _looks_trivial(query):
+        if force_direct or _looks_trivial(query):
+            step("SYNTHESIZER")
             synth = Synthesizer(self.provider).direct(query)
             emit(synth)
             return RunResult(
@@ -88,26 +105,32 @@ class OpenMul:
         critic = Critic(self.provider)
         synthesizer = Synthesizer(self.provider)
 
+        step("PLANNER")
         plan_msg = planner.plan(query)
         emit(plan_msg)
 
+        step("ANALYST")
         analyst_msg = analyst.analyze(query, plan_msg.output)
         emit(analyst_msg)
 
+        step("CRITIC")
         critic_msg = critic.review(query, analyst_msg.output)
         emit(critic_msg)
         confidence = Critic.parse_confidence(critic_msg.output)
 
         iterations = 1
         while confidence < self.confidence_threshold and iterations < self.max_iterations:
+            step("ANALYST")
             analyst_msg = analyst.analyze(query, plan_msg.output, critic_msg.output)
             emit(analyst_msg)
+            step("CRITIC")
             critic_msg = critic.review(query, analyst_msg.output)
             emit(critic_msg)
             confidence = Critic.parse_confidence(critic_msg.output)
             iterations += 1
 
         validated = [plan_msg, analyst_msg, critic_msg]
+        step("SYNTHESIZER")
         synth_msg = synthesizer.synthesize(query, validated)
         emit(synth_msg)
 
@@ -125,7 +148,14 @@ def run(
     query: str,
     provider: Optional[str] = None,
     on_message: Optional[OnMessage] = None,
+    on_step_start: Optional[OnStepStart] = None,
+    force_direct: bool = False,
     **kwargs,
 ) -> RunResult:
     """Convenience function: ``openmul.run("What is X?")``."""
-    return OpenMul.from_provider_name(provider, **kwargs).run(query, on_message=on_message)
+    return OpenMul.from_provider_name(provider, **kwargs).run(
+        query,
+        on_message=on_message,
+        on_step_start=on_step_start,
+        force_direct=force_direct,
+    )

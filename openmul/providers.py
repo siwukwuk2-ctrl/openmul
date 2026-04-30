@@ -75,7 +75,9 @@ class OpenAIProvider:
         model: str = "gpt-4o-mini",
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
-        max_tokens: int = 2048,
+        # Each agent is hard-capped at 120 words by its system prompt, so a
+        # generous-but-not-huge token budget keeps reasoning models snappy.
+        max_tokens: int = 1024,
         temperature: float = 0.2,
         max_retries: int = 8,
         retry_backoff: float = 0.75,

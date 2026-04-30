@@ -160,3 +160,51 @@ def test_trivial_query_emits_only_synthesizer_via_callback():
     engine = OpenMul(provider=MockProvider())
     engine.run("hi", on_message=seen.append)
     assert [m.agent for m in seen] == ["SYNTHESIZER"]
+
+
+def test_on_step_start_fires_before_each_agent():
+    provider = _scripted(
+        {
+            "planner": "1. ANALYST: do work\n2. SYNTHESIZER: produce answer",
+            "analyst": ["- step a"],
+            "critic": ["fine. confidence=0.95"],
+            "synthesizer": "Final.",
+        }
+    )
+    starts: list[str] = []
+    msgs: list[str] = []
+    engine = OpenMul(provider=provider)
+    engine.run(
+        "Explain how to implement a singly linked list in Python.",
+        on_message=lambda m: msgs.append(m.agent),
+        on_step_start=lambda name: starts.append(name),
+    )
+    # Each step_start happens immediately before its corresponding message.
+    assert starts == ["PLANNER", "ANALYST", "CRITIC", "SYNTHESIZER"]
+    assert msgs == ["PLANNER", "ANALYST", "CRITIC", "SYNTHESIZER"]
+
+
+def test_force_direct_skips_multi_agent_even_for_complex_query():
+    provider = _scripted(
+        {
+            "planner": "should not be called",
+            "analyst": ["should not be called"],
+            "critic": ["should not be called"],
+            "synthesizer": "Direct answer to a complex question.",
+        }
+    )
+    engine = OpenMul(provider=provider)
+    seen: list[AgentMessage] = []
+    result = engine.run(
+        "Explain in detail how the Raft consensus algorithm tolerates leader failures.",
+        on_message=seen.append,
+        force_direct=True,
+    )
+    assert result.skipped_multi_agent is True
+    assert [m.agent for m in seen] == ["SYNTHESIZER"]
+    assert result.answer == "Direct answer to a complex question."
+
+
+def test_default_max_iterations_is_one():
+    # Faster default — only run the Critic once.
+    assert OpenMul(provider=MockProvider()).max_iterations == 1
