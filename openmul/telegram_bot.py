@@ -414,17 +414,24 @@ def build_application(
                 return
             asyncio.run_coroutine_threadsafe(_on_message_async(msg), loop)
 
-        # Keep the Telegram "typing…" indicator alive for the entire run.
-        # Each send_chat_action expires after ~5s, so we re-send every 4s
-        # in a background task and cancel it once run() returns.
+        # Keep the Telegram "typing…" indicator alive for the entire run,
+        # but cap it at TYPING_MAX_SECONDS so a hung / very slow model
+        # doesn't make the chat permanently look like the bot is typing.
+        # The agents keep running in the background even after we stop
+        # sending the typing action.
+        TYPING_INTERVAL = 4
+        TYPING_MAX_SECONDS = 120
+
         async def _typing_loop() -> None:
             try:
-                while True:
+                elapsed = 0
+                while elapsed < TYPING_MAX_SECONDS:
                     try:
                         await chat.send_chat_action(action="typing")
                     except Exception:  # noqa: BLE001 — best-effort
                         pass
-                    await asyncio.sleep(4)
+                    await asyncio.sleep(TYPING_INTERVAL)
+                    elapsed += TYPING_INTERVAL
             except asyncio.CancelledError:
                 pass
 
