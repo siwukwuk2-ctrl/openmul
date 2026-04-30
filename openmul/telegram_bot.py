@@ -37,7 +37,16 @@ from typing import Dict, Iterable, List, Optional, Set
 
 from openmul.orchestrator import OpenMul
 from openmul.providers import get_provider
-from openmul.types import RunResult
+from openmul.types import AgentMessage, RunResult
+
+# Visual badges for each agent so the chat feels like watching a team work,
+# not like a single chatbot. Order matches the canonical pipeline.
+AGENT_BADGES = {
+    "PLANNER": "🧠 *PLANNER*",
+    "ANALYST": "🔬 *ANALYST*",
+    "CRITIC": "⚖️ *CRITIC*",
+    "SYNTHESIZER": "✨ *SYNTHESIZER*",
+}
 
 log = logging.getLogger("openmul.telegram")
 
@@ -81,6 +90,19 @@ def parse_allowed_users(raw: Optional[str]) -> Optional[Set[int]]:
         except ValueError:
             log.warning("Ignoring non-integer Telegram user id %r in allow-list", part)
     return out or None
+
+
+def render_agent_step(msg: AgentMessage, body_limit: int = 1200) -> str:
+    """Render one agent step as a single Telegram message.
+
+    The body is truncated so a single overly-chatty agent doesn't blow past
+    Telegram's 4096-char limit.
+    """
+    badge = AGENT_BADGES.get(msg.agent, f"*{msg.agent}*")
+    body = msg.output.strip() or "(empty)"
+    if len(body) > body_limit:
+        body = body[: body_limit - 1].rstrip() + "…"
+    return f"{badge}\n_{msg.task}_\n\n{body}"
 
 
 def chunk_message(text: str, limit: int = 3500) -> List[str]:
@@ -132,12 +154,13 @@ def is_allowed(user_id: Optional[int], allow_list: Optional[Iterable[int]]) -> b
 
 HELP_TEXT = (
     "OpenMul — multi-agent helper.\n\n"
-    "Just send me any message and I'll route it through the\n"
-    "PLANNER → ANALYST ↔ CRITIC → SYNTHESIZER pipeline.\n\n"
+    "Send me any message and a team of agents collaborates on the answer:\n"
+    "🧠 PLANNER → 🔬 ANALYST ↔ ⚖️ CRITIC → ✨ SYNTHESIZER\n\n"
     "Commands:\n"
     "/ask <query>   — explicitly ask a question\n"
-    "/verbose       — toggle full agent trace in replies\n"
-    "/status        — show provider, verbose mode, your user id\n"
+    "/quiet         — toggle: only show the final SYNTHESIZER answer\n"
+    "                 (default: stream every agent step)\n"
+    "/status        — show provider, current mode, your user id\n"
     "/help          — show this message"
 )
 
@@ -151,23 +174,27 @@ class _BotState:
         provider_name: str,
         rate_limiter: RateLimiter,
         allowed: Optional[Set[int]],
-        default_verbose: bool,
+        default_stream: bool,
         max_message_len: int,
     ) -> None:
         self.engine = engine
         self.provider_name = provider_name
         self.rate_limiter = rate_limiter
         self.allowed = allowed
-        self.default_verbose = default_verbose
+        # `default_stream` is the per-process default for "stream every agent
+        # step" behaviour. Per-chat overrides live in ``quiet_chats``.
+        self.default_stream = default_stream
         self.max_message_len = max_message_len
-        # Per-chat verbose override.
-        self.verbose_chats: Set[int] = set()
+        # Chats that have flipped the default — if default_stream is True,
+        # presence in this set means quiet mode; if False, presence means
+        # stream mode.
+        self.quiet_chats: Set[int] = set()
 
 
-def _wants_verbose(state: _BotState, chat_id: int) -> bool:
-    if state.default_verbose:
-        return chat_id not in state.verbose_chats  # default on, toggle off
-    return chat_id in state.verbose_chats  # default off, toggle on
+def _wants_stream(state: _BotState, chat_id: int) -> bool:
+    """Return True if this chat should see per-agent streaming messages."""
+    flipped = chat_id in state.quiet_chats
+    return state.default_stream ^ flipped
 
 
 def build_application(
@@ -222,30 +249,32 @@ def build_application(
             return
         chat = update.effective_chat
         user = update.effective_user
-        verbose = _wants_verbose(state, chat.id) if chat else False
+        stream = _wants_stream(state, chat.id) if chat else state.default_stream
         await _send_chunked(
             update,
             (
                 f"provider: {state.provider_name}\n"
-                f"verbose:  {verbose}\n"
+                f"mode:     {'stream agents' if stream else 'quiet (final only)'}\n"
                 f"your id:  {user.id if user else 'unknown'}\n"
                 f"allow-list: "
                 f"{'open' if state.allowed is None else len(state.allowed)} user(s)"
             ),
         )
 
-    async def cmd_verbose(update: "Update", _ctx: "ContextTypes.DEFAULT_TYPE") -> None:
+    async def cmd_quiet(update: "Update", _ctx: "ContextTypes.DEFAULT_TYPE") -> None:
         if await _reject_if_disallowed(update):
             return
         chat = update.effective_chat
         if chat is None:
             return
-        if chat.id in state.verbose_chats:
-            state.verbose_chats.discard(chat.id)
+        if chat.id in state.quiet_chats:
+            state.quiet_chats.discard(chat.id)
         else:
-            state.verbose_chats.add(chat.id)
-        verbose = _wants_verbose(state, chat.id)
-        await chat.send_message(f"verbose mode: {'ON' if verbose else 'OFF'}")
+            state.quiet_chats.add(chat.id)
+        stream = _wants_stream(state, chat.id)
+        await chat.send_message(
+            "mode: " + ("stream every agent step" if stream else "quiet (final answer only)")
+        )
 
     async def cmd_ask(update: "Update", ctx: "ContextTypes.DEFAULT_TYPE") -> None:
         if await _reject_if_disallowed(update):
@@ -273,12 +302,45 @@ def build_application(
                 f"Rate limit: please wait {wait:.1f}s before the next query."
             )
             return
+
+        stream = _wants_stream(state, chat.id)
+        loop = asyncio.get_running_loop()
+        seen_synthesizer = False
+
+        async def _send_step(msg: AgentMessage) -> None:
+            nonlocal seen_synthesizer
+            # Always skip streaming the SYNTHESIZER step — its content IS the
+            # final answer and we send that as a polished standalone message
+            # below.
+            if msg.agent == "SYNTHESIZER":
+                seen_synthesizer = True
+                return
+            try:
+                await chat.send_message(
+                    render_agent_step(msg, body_limit=state.max_message_len),
+                    parse_mode="Markdown",
+                )
+            except Exception:  # noqa: BLE001 — Markdown errors must not break the run
+                # Retry without Markdown in case the body has unbalanced
+                # asterisks / underscores.
+                try:
+                    await chat.send_message(render_agent_step(msg, body_limit=state.max_message_len))
+                except Exception:
+                    log.exception("Failed to send agent step")
+
+        def _on_message(msg: AgentMessage) -> None:
+            if not stream:
+                return
+            # We're called from a worker thread (asyncio.to_thread); schedule
+            # the actual Telegram send back on the bot's event loop.
+            asyncio.run_coroutine_threadsafe(_send_step(msg), loop)
+
         try:
             await chat.send_chat_action(action="typing")
         except Exception:  # noqa: BLE001 — typing indicator is best-effort
             pass
         try:
-            result = await asyncio.to_thread(state.engine.run, query)
+            result = await asyncio.to_thread(state.engine.run, query, _on_message)
         except Exception as exc:  # noqa: BLE001 — surface model/provider errors
             log.exception("OpenMul.run failed")
             msg = str(exc)
@@ -290,15 +352,21 @@ def build_application(
             else:
                 await chat.send_message(f"Provider error: {msg}")
             return
-        await _send_chunked(update, result.answer or "(empty answer)")
-        if _wants_verbose(state, chat.id):
-            await _send_chunked(update, format_verbose_trace(result))
+        # Final synthesised answer goes as a clean standalone message so the
+        # user always gets a definitive reply at the end of the stream.
+        header = "✨ *Final answer*\n\n" if stream and seen_synthesizer else ""
+        final_text = header + (result.answer or "(empty answer)")
+        try:
+            for chunk in chunk_message(final_text, limit=state.max_message_len):
+                await chat.send_message(chunk, parse_mode="Markdown")
+        except Exception:  # noqa: BLE001
+            await _send_chunked(update, result.answer or "(empty answer)")
 
     app = ApplicationBuilder().token(token).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("verbose", cmd_verbose))
+    app.add_handler(CommandHandler("quiet", cmd_quiet))
     app.add_handler(CommandHandler("ask", cmd_ask))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
     return app
@@ -317,7 +385,7 @@ def _build_state_from_env() -> tuple[str, _BotState]:
 
     interval = float(os.environ.get("OPENMUL_TELEGRAM_RATE_LIMIT", "5"))
     allowed = parse_allowed_users(os.environ.get("OPENMUL_TELEGRAM_ALLOWED"))
-    default_verbose = os.environ.get("OPENMUL_TELEGRAM_VERBOSE", "0") in ("1", "true", "yes")
+    default_stream = os.environ.get("OPENMUL_TELEGRAM_STREAM", "1") in ("1", "true", "yes")
     max_len = int(os.environ.get("OPENMUL_TELEGRAM_MAX_LEN", "3500"))
 
     state = _BotState(
@@ -325,7 +393,7 @@ def _build_state_from_env() -> tuple[str, _BotState]:
         provider_name=provider_name,
         rate_limiter=RateLimiter(interval_seconds=interval),
         allowed=allowed,
-        default_verbose=default_verbose,
+        default_stream=default_stream,
         max_message_len=max_len,
     )
     return token, state

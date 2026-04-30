@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from openmul.orchestrator import OpenMul, _looks_trivial
 from openmul.providers import MockProvider
+from openmul.types import AgentMessage
 
 
 def _scripted(responses):
@@ -110,3 +111,52 @@ def test_looks_trivial_heuristic():
     assert not _looks_trivial(
         "Explain in detail how the Raft consensus algorithm tolerates leader failures."
     )
+
+
+def test_run_invokes_on_message_callback_in_order():
+    provider = _scripted(
+        {
+            "planner": "1. ANALYST: do work\n2. SYNTHESIZER: produce answer",
+            "analyst": ["- step a\n- step b"],
+            "critic": ["Looks correct. confidence=0.95"],
+            "synthesizer": "Final answer here.",
+        }
+    )
+    seen: list[AgentMessage] = []
+    engine = OpenMul(provider=provider)
+    result = engine.run(
+        "Explain how to implement a singly linked list in Python.",
+        on_message=seen.append,
+    )
+    # Callback should fire once per agent message, in pipeline order.
+    assert [m.agent for m in seen] == ["PLANNER", "ANALYST", "CRITIC", "SYNTHESIZER"]
+    assert seen == result.messages
+
+
+def test_run_swallows_callback_errors():
+    provider = _scripted(
+        {
+            "planner": "1. SYNTHESIZER: short answer",
+            "analyst": ["- ok"],
+            "critic": ["all good. confidence=0.95"],
+            "synthesizer": "Done.",
+        }
+    )
+
+    def boom(_msg: AgentMessage) -> None:
+        raise RuntimeError("UI exploded")
+
+    engine = OpenMul(provider=provider)
+    # Should not propagate the callback error.
+    result = engine.run(
+        "Explain CAP theorem in distributed systems clearly.",
+        on_message=boom,
+    )
+    assert result.answer == "Done."
+
+
+def test_trivial_query_emits_only_synthesizer_via_callback():
+    seen: list[AgentMessage] = []
+    engine = OpenMul(provider=MockProvider())
+    engine.run("hi", on_message=seen.append)
+    assert [m.agent for m in seen] == ["SYNTHESIZER"]

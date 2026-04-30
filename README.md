@@ -93,12 +93,16 @@ OPENAI_API_KEY=sk-...                   \
 openmul-bot
 ```
 
+By default the bot **streams every agent step** as a separate message —
+🧠 PLANNER → 🔬 ANALYST → ⚖️ CRITIC → ✨ SYNTHESIZER — so the chat feels
+like watching a small team collaborate, not a single black-box chatbot.
+
 Talk to the bot:
 
 - send any plain message → it gets routed through the full pipeline
 - `/ask <query>` — same thing, explicitly
-- `/verbose` — toggle the agent trace in replies
-- `/status` — show provider, verbose mode, your Telegram user id
+- `/quiet` — toggle: only show the final SYNTHESIZER answer (no per-agent stream)
+- `/status` — show provider, current mode, your Telegram user id
 - `/help` / `/start` — show usage
 
 | env var                          | purpose                                                     | default |
@@ -106,7 +110,7 @@ Talk to the bot:
 | `OPENMUL_TELEGRAM_TOKEN`         | bot token from @BotFather                                   | —       |
 | `OPENMUL_TELEGRAM_ALLOWED`       | comma-separated allow-list of Telegram user IDs             | open    |
 | `OPENMUL_TELEGRAM_RATE_LIMIT`    | min seconds between queries from the same user              | `5`     |
-| `OPENMUL_TELEGRAM_VERBOSE`       | `1` → send the agent trace by default                       | `0`     |
+| `OPENMUL_TELEGRAM_STREAM`        | `0` → start in quiet mode (only final answer)               | `1`     |
 | `OPENMUL_TELEGRAM_MAX_LEN`       | max chars per Telegram message (longer answers are chunked) | `3500`  |
 
 Provider configuration (`OPENMUL_PROVIDER`, `OPENMUL_BASE_URL`, etc.) works
