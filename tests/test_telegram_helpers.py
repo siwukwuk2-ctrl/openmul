@@ -10,11 +10,14 @@ from openmul.orchestrator import OpenMul
 from openmul.providers import MockProvider
 from openmul.telegram_bot import (
     RateLimiter,
+    agent_snippet,
     chunk_message,
+    format_live_feed,
     format_verbose_trace,
     is_allowed,
     parse_allowed_users,
 )
+from openmul.types import AgentMessage
 
 
 def test_rate_limiter_first_call_allowed():
@@ -108,3 +111,40 @@ def test_format_verbose_trace_truncates_when_too_long():
     rendered = format_verbose_trace(result, limit=80)
     assert len(rendered) <= 80
     assert rendered.endswith("(truncated)")
+
+
+def test_agent_snippet_picks_first_meaningful_line():
+    msg = AgentMessage(
+        agent="PLANNER",
+        task="Decompose query",
+        output="\n\n1. ANALYST: do the work\n2. CRITIC: review",
+    )
+    assert agent_snippet(msg) == "ANALYST: do the work"
+
+
+def test_agent_snippet_strips_bullets_and_truncates():
+    long = "x" * 200
+    msg = AgentMessage(agent="ANALYST", task="reason", output=f"- {long}")
+    snippet = agent_snippet(msg, limit=50)
+    assert len(snippet) <= 50
+    assert snippet.endswith("…")
+    assert not snippet.startswith("-")
+
+
+def test_agent_snippet_falls_back_to_task_when_output_empty():
+    msg = AgentMessage(agent="CRITIC", task="Review analyst output", output="")
+    assert agent_snippet(msg) == "Review analyst output"
+
+
+def test_format_live_feed_renders_header_and_lines():
+    out = format_live_feed(
+        ["🧠 *PLANNER*: \"do x\"", "🔬 *ANALYST*: _thinking…_"],
+        header="🤖 *Working*",
+    )
+    assert out.startswith("🤖 *Working*")
+    assert "PLANNER" in out and "ANALYST" in out
+    assert "thinking" in out
+
+
+def test_format_live_feed_empty_returns_just_header():
+    assert format_live_feed([], header="🤖 H") == "🤖 H"

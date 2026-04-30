@@ -39,21 +39,13 @@ from openmul.orchestrator import OpenMul
 from openmul.providers import get_provider
 from openmul.types import AgentMessage, RunResult
 
-# Visual badges for each agent so the chat feels like watching a team work,
-# not like a single chatbot. Order matches the canonical pipeline.
-AGENT_BADGES = {
-    "PLANNER": "🧠 *PLANNER*",
-    "ANALYST": "🔬 *ANALYST*",
-    "CRITIC": "⚖️ *CRITIC*",
-    "SYNTHESIZER": "✨ *SYNTHESIZER*",
-}
-
-# What to label "I'm starting to think" placeholders with.
-AGENT_TASK_HINTS = {
-    "PLANNER": "decomposing the query…",
-    "ANALYST": "running the reasoning…",
-    "CRITIC": "reviewing the analysis…",
-    "SYNTHESIZER": "polishing the final answer…",
+# Compact single-emoji glyph per agent — used in the Hermes-style live feed
+# where each line is a single action ("🧠 PLANNER: …").
+AGENT_GLYPHS = {
+    "PLANNER": "🧠",
+    "ANALYST": "🔬",
+    "CRITIC": "⚖️",
+    "SYNTHESIZER": "✨",
 }
 
 log = logging.getLogger("openmul.telegram")
@@ -100,17 +92,37 @@ def parse_allowed_users(raw: Optional[str]) -> Optional[Set[int]]:
     return out or None
 
 
-def render_agent_step(msg: AgentMessage, body_limit: int = 1200) -> str:
-    """Render one agent step as a single Telegram message.
+def agent_snippet(msg: AgentMessage, limit: int = 60) -> str:
+    """Extract a short, single-line snippet of an agent's output.
 
-    The body is truncated so a single overly-chatty agent doesn't blow past
-    Telegram's 4096-char limit.
+    Hermes-style activity feeds show ~50 chars of "what was just done".
+    We pick the first meaningful line of the output (skipping numbering),
+    strip markdown bullets, then truncate.
     """
-    badge = AGENT_BADGES.get(msg.agent, f"*{msg.agent}*")
-    body = msg.output.strip() or "(empty)"
-    if len(body) > body_limit:
-        body = body[: body_limit - 1].rstrip() + "…"
-    return f"{badge}\n_{msg.task}_\n\n{body}"
+    body = (msg.output or "").strip()
+    snippet = ""
+    for raw in body.splitlines():
+        line = raw.strip().lstrip("-*•").strip()
+        # Strip "1. " / "1) " style numbering at the start.
+        if len(line) >= 2 and line[0].isdigit():
+            cleaned = line.lstrip("0123456789").lstrip(".)").strip()
+            if cleaned:
+                line = cleaned
+        if line:
+            snippet = line
+            break
+    if not snippet:
+        snippet = msg.task or "(no output)"
+    if len(snippet) > limit:
+        snippet = snippet[: limit - 1].rstrip() + "…"
+    return snippet
+
+
+def format_live_feed(lines: List[str], header: str = "🤖 *OpenMul agents working…*") -> str:
+    """Render the running list of agent activity as a single Telegram message."""
+    if not lines:
+        return header
+    return header + "\n\n" + "\n".join(lines)
 
 
 def chunk_message(text: str, limit: int = 3500) -> List[str]:
@@ -333,70 +345,74 @@ def build_application(
         stream = _wants_stream(state, chat.id)
         fast = chat.id in state.fast_chats
         loop = asyncio.get_running_loop()
-        seen_synthesizer = False
-        # message_id of the most recent "agent thinking…" placeholder.
-        # We edit it in place once the agent's content arrives so the chat
-        # gives instant feedback instead of long silent gaps.
-        current_placeholder: Dict[str, Optional[int]] = {"id": None, "agent": None}
 
-        async def _send_placeholder(agent: str) -> None:
-            if not stream or agent == "SYNTHESIZER":
-                # SYNTHESIZER content is folded into the polished final
-                # answer below, so no placeholder for it.
-                return
-            badge = AGENT_BADGES.get(agent, f"*{agent}*")
-            hint = AGENT_TASK_HINTS.get(agent, "thinking…")
-            try:
-                msg = await chat.send_message(
-                    f"{badge}\n_{hint}_",
-                    parse_mode="Markdown",
-                )
-                current_placeholder["id"] = msg.message_id
-                current_placeholder["agent"] = agent
-            except Exception:  # noqa: BLE001
-                log.exception("Failed to send placeholder for %s", agent)
-                current_placeholder["id"] = None
+        # Hermes-style live activity feed: ONE message that grows over time.
+        # Each line is "<glyph> AGENT: <snippet>" — initially "thinking…",
+        # then replaced with a short snippet of the actual output.
+        feed_lines: List[str] = []
+        feed_msg_id: Dict[str, Optional[int]] = {"id": None}
+        edit_lock = asyncio.Lock()
+        last_edited_text: Dict[str, str] = {"text": ""}
 
-        async def _resolve_placeholder(msg: AgentMessage) -> None:
-            nonlocal seen_synthesizer
-            if msg.agent == "SYNTHESIZER":
-                seen_synthesizer = True
-                return
-            text = render_agent_step(msg, body_limit=state.max_message_len)
-            placeholder_id = current_placeholder["id"]
-            if (
-                placeholder_id is not None
-                and current_placeholder["agent"] == msg.agent
-            ):
+        async def _push_feed_text(text: str) -> None:
+            """Send the feed message if it doesn't exist yet, else edit it."""
+            if text == last_edited_text["text"]:
+                return  # no-op edit; Telegram would reject anyway
+            async with edit_lock:
+                if feed_msg_id["id"] is None:
+                    try:
+                        msg = await chat.send_message(text, parse_mode="Markdown")
+                        feed_msg_id["id"] = msg.message_id
+                        last_edited_text["text"] = text
+                    except Exception:  # noqa: BLE001
+                        log.exception("Failed to send live feed message")
+                    return
                 try:
                     await chat.get_bot().edit_message_text(
                         chat_id=chat.id,
-                        message_id=placeholder_id,
+                        message_id=feed_msg_id["id"],
                         text=text,
                         parse_mode="Markdown",
                     )
-                    return
+                    last_edited_text["text"] = text
                 except Exception:  # noqa: BLE001
-                    # Edit failed (Markdown parsing, message gone, etc.) —
-                    # fall back to a fresh send.
+                    # Edit can fail if Markdown is unbalanced or content
+                    # didn't change — both are recoverable.
                     pass
-            try:
-                await chat.send_message(text, parse_mode="Markdown")
-            except Exception:  # noqa: BLE001
-                try:
-                    await chat.send_message(text)
-                except Exception:
-                    log.exception("Failed to send agent step")
+
+        async def _on_step_start_async(agent: str) -> None:
+            if not stream or agent == "SYNTHESIZER":
+                # We don't surface the synthesizer in the live feed; its
+                # output IS the final answer that we send as a clean
+                # standalone message below.
+                return
+            glyph = AGENT_GLYPHS.get(agent, "•")
+            feed_lines.append(f"{glyph} *{agent}*: _thinking…_")
+            await _push_feed_text(format_live_feed(feed_lines))
+
+        async def _on_message_async(msg: AgentMessage) -> None:
+            if not stream or msg.agent == "SYNTHESIZER":
+                return
+            glyph = AGENT_GLYPHS.get(msg.agent, "•")
+            snippet = agent_snippet(msg)
+            # Replace the matching "thinking…" line with the resolved one.
+            replaced = False
+            for i in range(len(feed_lines) - 1, -1, -1):
+                if feed_lines[i].startswith(f"{glyph} *{msg.agent}*:") and "thinking" in feed_lines[i]:
+                    feed_lines[i] = f'{glyph} *{msg.agent}*: "{snippet}"'
+                    replaced = True
+                    break
+            if not replaced:
+                feed_lines.append(f'{glyph} *{msg.agent}*: "{snippet}"')
+            await _push_feed_text(format_live_feed(feed_lines))
 
         def _on_step_start(agent: str) -> None:
-            asyncio.run_coroutine_threadsafe(_send_placeholder(agent), loop)
+            asyncio.run_coroutine_threadsafe(_on_step_start_async(agent), loop)
 
         def _on_message(msg: AgentMessage) -> None:
             if not stream:
-                # In quiet/non-streaming mode we just rely on the final
-                # synthesised answer below; nothing to do per-step.
                 return
-            asyncio.run_coroutine_threadsafe(_resolve_placeholder(msg), loop)
+            asyncio.run_coroutine_threadsafe(_on_message_async(msg), loop)
 
         try:
             await chat.send_chat_action(action="typing")
@@ -417,9 +433,18 @@ def build_application(
             else:
                 await chat.send_message(f"Provider error: {msg}")
             return
-        # Final synthesised answer goes as a clean standalone message so the
-        # user always gets a definitive reply at the end of the stream.
-        header = "✨ *Final answer*\n\n" if stream and seen_synthesizer else ""
+        # Cap the live feed with a "done" marker so the user sees that the
+        # team finished, then send the final synthesised answer as its own
+        # clean message.
+        if stream and feed_msg_id["id"] is not None:
+            done_lines = list(feed_lines)
+            done_lines.append("✨ *SYNTHESIZER*: _final answer below_")
+            try:
+                await _push_feed_text(format_live_feed(done_lines, header="🤖 *OpenMul — done*"))
+            except Exception:  # noqa: BLE001
+                pass
+
+        header = "✨ *Final answer*\n\n" if stream and feed_msg_id["id"] is not None else ""
         final_text = header + (result.answer or "(empty answer)")
         try:
             for chunk in chunk_message(final_text, limit=state.max_message_len):
