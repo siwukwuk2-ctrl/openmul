@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openmul"
+version = "0.1.0"
+description = "OpenMul — a lightweight multi-agent system (Planner, Analyst, Critic, Synthesizer)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Abdul Latif" }]
+dependencies = []
+
+[project.optional-dependencies]
+openai = ["openai>=1.40"]
+anthropic = ["anthropic>=0.34"]
+http = ["httpx>=0.27"]
+all = ["openai>=1.40", "anthropic>=0.34", "httpx>=0.27"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+openmul = "openmul.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["openmul*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+ignore = ["E501"]

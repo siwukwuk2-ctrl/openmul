@@ -1,0 +1,112 @@
+"""Tests for the OpenMul orchestrator using a scripted mock provider."""
+
+from __future__ import annotations
+
+from openmul.orchestrator import OpenMul, _looks_trivial
+from openmul.providers import MockProvider
+
+
+def _scripted(responses):
+    """Return a MockProvider that replies based on the agent role in ``system``."""
+
+    def responder(system: str, user: str) -> str:
+        # Match on the "You are <ROLE>" preamble so we don't get fooled by
+        # roles being mentioned in another agent's prompt body.
+        first_line = system.splitlines()[0].lower()
+        if "planner" in first_line:
+            return responses["planner"]
+        if "synthesizer" in first_line:
+            return responses["synthesizer"]
+        if "critic" in first_line:
+            return responses["critic"].pop(0) if responses["critic"] else "(no more critic)"
+        if "analyst" in first_line:
+            return responses["analyst"].pop(0) if responses["analyst"] else "(no more analyst)"
+        return "(unmatched)"
+
+    return MockProvider(responder=responder)
+
+
+def test_trivial_query_skips_multi_agent():
+    engine = OpenMul(provider=MockProvider())
+    result = engine.run("hi")
+    assert result.skipped_multi_agent is True
+    assert result.iterations == 0
+    assert len(result.messages) == 1
+    assert result.messages[0].agent == "SYNTHESIZER"
+
+
+def test_complex_query_runs_full_pipeline_high_confidence():
+    provider = _scripted(
+        {
+            "planner": "1. ANALYST: do work\n2. SYNTHESIZER: produce answer",
+            "analyst": ["- step a\n- step b"],
+            "critic": ["Looks correct. confidence=0.95"],
+            "synthesizer": "Final answer here.",
+        }
+    )
+    engine = OpenMul(provider=provider)
+    result = engine.run("Explain how to implement a singly linked list in Python.")
+    assert result.skipped_multi_agent is False
+    assert result.iterations == 1
+    assert result.confidence == 0.95
+    assert result.answer == "Final answer here."
+    agents = [m.agent for m in result.messages]
+    assert agents == ["PLANNER", "ANALYST", "CRITIC", "SYNTHESIZER"]
+
+
+def test_low_confidence_triggers_second_iteration():
+    provider = _scripted(
+        {
+            "planner": "1. ANALYST: do work",
+            "analyst": ["- v1 reasoning", "- v2 reasoning (fixed)"],
+            "critic": [
+                "Missing edge case. confidence=0.40",
+                "Now correct. confidence=0.92",
+            ],
+            "synthesizer": "Final answer v2.",
+        }
+    )
+    engine = OpenMul(provider=provider, max_iterations=2)
+    result = engine.run(
+        "Write a function that reverses a string and analyse its complexity in detail."
+    )
+    assert result.iterations == 2
+    assert result.confidence == 0.92
+    assert result.answer == "Final answer v2."
+
+
+def test_max_iterations_is_respected():
+    provider = _scripted(
+        {
+            "planner": "1. ANALYST: do work",
+            "analyst": ["v1", "v2", "v3"],
+            "critic": [
+                "bad. confidence=0.10",
+                "still bad. confidence=0.20",
+                "still bad. confidence=0.20",
+            ],
+            "synthesizer": "Best-effort final answer.",
+        }
+    )
+    engine = OpenMul(provider=provider, max_iterations=2)
+    result = engine.run(
+        "Discuss tradeoffs of different sorting algorithms in distributed systems."
+    )
+    assert result.iterations == 2
+    assert result.answer == "Best-effort final answer."
+
+
+def test_confidence_parser_handles_missing_value():
+    from openmul.agents import Critic
+
+    assert Critic.parse_confidence("looks fine") == 0.0
+    assert Critic.parse_confidence("ok confidence=0.7 more text") == 0.7
+    assert Critic.parse_confidence("CONFIDENCE = 1.5") == 1.0
+
+
+def test_looks_trivial_heuristic():
+    assert _looks_trivial("hi")
+    assert _looks_trivial("2+2")
+    assert not _looks_trivial(
+        "Explain in detail how the Raft consensus algorithm tolerates leader failures."
+    )
