@@ -22,6 +22,7 @@ pip install -e .                 # core (mock provider only)
 pip install -e '.[openai]'       # add OpenAI support
 pip install -e '.[anthropic]'    # add Anthropic support
 pip install -e '.[http]'         # add Ollama support (httpx)
+pip install -e '.[telegram]'     # add the Telegram bot frontend
 pip install -e '.[all,dev]'      # everything + test deps
 ```
 
@@ -77,6 +78,39 @@ for msg in result.messages:
 | `OPENAI_API_KEY`     | required for OpenAI                                                     | —                             |
 | `ANTHROPIC_API_KEY`  | required for Anthropic                                                  | —                             |
 | `OLLAMA_BASE_URL`    | base URL for a local Ollama server                                      | `http://localhost:11434`      |
+
+## Telegram bot
+
+OpenMul ships a Telegram frontend so you can chat with the multi-agent
+pipeline from your phone.
+
+```bash
+pip install -e '.[telegram,openai]'
+
+OPENMUL_TELEGRAM_TOKEN="123456:abc..."  \
+OPENMUL_PROVIDER=openai                 \
+OPENAI_API_KEY=sk-...                   \
+openmul-bot
+```
+
+Talk to the bot:
+
+- send any plain message → it gets routed through the full pipeline
+- `/ask <query>` — same thing, explicitly
+- `/verbose` — toggle the agent trace in replies
+- `/status` — show provider, verbose mode, your Telegram user id
+- `/help` / `/start` — show usage
+
+| env var                          | purpose                                                     | default |
+| -------------------------------- | ----------------------------------------------------------- | ------- |
+| `OPENMUL_TELEGRAM_TOKEN`         | bot token from @BotFather                                   | —       |
+| `OPENMUL_TELEGRAM_ALLOWED`       | comma-separated allow-list of Telegram user IDs             | open    |
+| `OPENMUL_TELEGRAM_RATE_LIMIT`    | min seconds between queries from the same user              | `5`     |
+| `OPENMUL_TELEGRAM_VERBOSE`       | `1` → send the agent trace by default                       | `0`     |
+| `OPENMUL_TELEGRAM_MAX_LEN`       | max chars per Telegram message (longer answers are chunked) | `3500`  |
+
+Provider configuration (`OPENMUL_PROVIDER`, `OPENMUL_BASE_URL`, etc.) works
+the same way as for the CLI.
 
 ## Tests
 
