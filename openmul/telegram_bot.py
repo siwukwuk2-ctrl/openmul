@@ -414,10 +414,21 @@ def build_application(
                 return
             asyncio.run_coroutine_threadsafe(_on_message_async(msg), loop)
 
-        try:
-            await chat.send_chat_action(action="typing")
-        except Exception:  # noqa: BLE001 — typing indicator is best-effort
-            pass
+        # Keep the Telegram "typing…" indicator alive for the entire run.
+        # Each send_chat_action expires after ~5s, so we re-send every 4s
+        # in a background task and cancel it once run() returns.
+        async def _typing_loop() -> None:
+            try:
+                while True:
+                    try:
+                        await chat.send_chat_action(action="typing")
+                    except Exception:  # noqa: BLE001 — best-effort
+                        pass
+                    await asyncio.sleep(4)
+            except asyncio.CancelledError:
+                pass
+
+        typing_task = asyncio.create_task(_typing_loop())
         try:
             result = await asyncio.to_thread(
                 state.engine.run, query, _on_message, _on_step_start, fast
@@ -433,6 +444,8 @@ def build_application(
             else:
                 await chat.send_message(f"Provider error: {msg}")
             return
+        finally:
+            typing_task.cancel()
         # Cap the live feed with a "done" marker so the user sees that the
         # team finished, then send the final synthesised answer as its own
         # clean message.
