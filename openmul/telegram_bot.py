@@ -281,7 +281,14 @@ def build_application(
             result = await asyncio.to_thread(state.engine.run, query)
         except Exception as exc:  # noqa: BLE001 — surface model/provider errors
             log.exception("OpenMul.run failed")
-            await chat.send_message(f"Error: {exc}")
+            msg = str(exc)
+            if "no choices" in msg or "choices=null" in msg:
+                await chat.send_message(
+                    "Provider lagi flaky / nge-block (return empty completions). "
+                    "Coba ulang sebentar lagi, atau ganti model / provider."
+                )
+            else:
+                await chat.send_message(f"Provider error: {msg}")
             return
         await _send_chunked(update, result.answer or "(empty answer)")
         if _wants_verbose(state, chat.id):

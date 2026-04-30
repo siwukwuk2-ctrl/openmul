@@ -77,8 +77,9 @@ class OpenAIProvider:
         base_url: Optional[str] = None,
         max_tokens: int = 2048,
         temperature: float = 0.2,
-        max_retries: int = 5,
-        retry_backoff: float = 0.5,
+        max_retries: int = 8,
+        retry_backoff: float = 0.75,
+        retry_backoff_cap: float = 8.0,
         **client_kwargs: Any,
     ) -> None:
         try:
@@ -97,6 +98,7 @@ class OpenAIProvider:
         self.temperature = temperature
         self.max_retries = max(1, max_retries)
         self.retry_backoff = max(0.0, retry_backoff)
+        self.retry_backoff_cap = max(self.retry_backoff, retry_backoff_cap)
 
     def complete(self, system: str, user: str) -> str:
         import time
@@ -104,7 +106,10 @@ class OpenAIProvider:
         last_error: Optional[Exception] = None
         for attempt in range(self.max_retries):
             if attempt > 0 and self.retry_backoff > 0:
-                time.sleep(self.retry_backoff * attempt)
+                # Exponential backoff (capped) — flaky proxies often recover
+                # within a few seconds.
+                delay = min(self.retry_backoff * (2 ** (attempt - 1)), self.retry_backoff_cap)
+                time.sleep(delay)
             try:
                 resp = self._client.chat.completions.create(
                     model=self.model,
@@ -223,17 +228,23 @@ def get_provider(name: Optional[str] = None) -> LLMProvider:
         )
         api_key = os.environ.get("OPENMUL_API_KEY") or os.environ.get("OPENAI_API_KEY")
         default_model = "gpt-4o-mini"
-        max_tokens_env = os.environ.get("OPENMUL_MAX_TOKENS")
         kwargs: Dict[str, Any] = {
             "model": os.environ.get("OPENMUL_MODEL", default_model),
             "api_key": api_key,
             "base_url": base_url,
         }
-        if max_tokens_env:
-            try:
-                kwargs["max_tokens"] = int(max_tokens_env)
-            except ValueError:
-                pass
+        for env_name, kwarg_name, cast in (
+            ("OPENMUL_MAX_TOKENS", "max_tokens", int),
+            ("OPENMUL_MAX_RETRIES", "max_retries", int),
+            ("OPENMUL_RETRY_BACKOFF", "retry_backoff", float),
+            ("OPENMUL_TEMPERATURE", "temperature", float),
+        ):
+            raw = os.environ.get(env_name)
+            if raw:
+                try:
+                    kwargs[kwarg_name] = cast(raw)
+                except ValueError:
+                    pass
         return OpenAIProvider(**kwargs)
     if chosen == "anthropic":
         return AnthropicProvider(
